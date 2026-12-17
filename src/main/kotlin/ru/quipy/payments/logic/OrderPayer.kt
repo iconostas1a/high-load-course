@@ -1,20 +1,22 @@
 package ru.quipy.payments.logic
 
-import io.micrometer.core.instrument.Gauge
 import io.micrometer.core.instrument.MeterRegistry
-import jakarta.annotation.PostConstruct
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import org.slf4j.Logger
 import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.annotation.Autowired
+import org.springframework.http.HttpStatus
 import org.springframework.stereotype.Service
-import ru.quipy.common.utils.CallerBlockingRejectedExecutionHandler
-import ru.quipy.common.utils.NamedThreadFactory
-import ru.quipy.core.EventSourcingService
-import ru.quipy.payments.api.PaymentAggregate
+import org.springframework.web.server.ResponseStatusException
+import ru.quipy.payments.api.PaymentCreatedEvent
+import ru.quipy.payments.api.PaymentProcessedEvent
+import ru.quipy.payments.api.PaymentSubmittedEvent
+import java.time.Duration
 import java.util.*
-import java.util.concurrent.LinkedBlockingQueue
-import java.util.concurrent.ThreadPoolExecutor
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.ceil
 
@@ -23,14 +25,13 @@ class OrderPayer {
 
     companion object {
         val logger: Logger = LoggerFactory.getLogger(OrderPayer::class.java)
-        private const val EXTRA_THREADS = 2
     }
 
     @Autowired
-    private lateinit var paymentESService: EventSourcingService<UUID, PaymentAggregate, PaymentAggregateState>
+    private lateinit var paymentService: PaymentService
 
     @Autowired
-    private lateinit var paymentService: PaymentService
+    private lateinit var databaseWork: PaymentDatabaseWork
 
     @Autowired
     private lateinit var meterRegistry: MeterRegistry
@@ -47,65 +48,47 @@ class OrderPayer {
             account.parallelRequests * 1_000.0 / processingMillis,
         ).coerceAtLeast(1.0)
     }
-    private val maxConcurrentRequests by lazy {
-        minOf(
-            account.parallelRequests,
-            ceil(throughputPerSecond * processingMillis / 1_000.0).toInt(),
-        ).coerceAtLeast(1) + EXTRA_THREADS
-    }
+    private val maxConcurrentRequests by lazy { account.parallelRequests.coerceAtLeast(1) }
 
     private val paymentsInProgress = AtomicInteger(0)
 
-    private val paymentExecutor by lazy {
-        ThreadPoolExecutor(
-            maxConcurrentRequests,
-            maxConcurrentRequests,
-            0L,
-            TimeUnit.MILLISECONDS,
-            LinkedBlockingQueue(8_000),
-            NamedThreadFactory("payment-submission-executor"),
-            CallerBlockingRejectedExecutionHandler()
-        )
-    }
-
-    @PostConstruct
-    fun registerExecutorMetrics() {
-        logger.info("Payment executor workers: {}", maxConcurrentRequests)
-
-        Gauge.builder(
-            "order_payer_queue_size",
-            paymentExecutor.queue
-        ) { queue -> queue.size.toDouble() }
-            .description("Current number of payment tasks waiting in the queue")
-            .baseUnit("tasks")
-            .register(meterRegistry)
-
-        Gauge.builder(
-            "order_payer_active_workers",
-            paymentExecutor
-        ) { executor -> executor.activeCount.toDouble() }
-            .description("Current number of active payment worker threads")
-            .baseUnit("threads")
-            .register(meterRegistry)
-    }
+    private val paymentScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     fun processPayment(orderId: UUID, amount: Int, paymentId: UUID, deadline: Long): Long {
         val createdAt = System.currentTimeMillis()
 
-        if (!reservePlaceBefore(deadline)) return createdAt
+        if (!reservePlaceBefore(deadline)) {
+            throw ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "Payment cannot be completed before deadline")
+        }
 
-        paymentExecutor.submit {
+        paymentScope.launch {
             try {
-                val createdEvent = paymentESService.create {
-                    it.create(
-                        paymentId,
-                        orderId,
-                        amount
-                    )
-                }
-                logger.trace("Payment ${createdEvent.paymentId} for order $orderId created.")
-
-                paymentService.submitPaymentRequest(paymentId, amount, createdAt, deadline)
+                val transactionId = UUID.randomUUID()
+                val submissionStartedAt = now()
+                val spentInQueue = Duration.ofMillis(submissionStartedAt - createdAt)
+                databaseWork.prepare(
+                    paymentId,
+                    PaymentCreatedEvent(paymentId, orderId, amount),
+                    PaymentSubmittedEvent(paymentId, true, orderId, transactionId, submissionStartedAt, spentInQueue),
+                )
+                val result = paymentService.submitPaymentRequest(paymentId, amount, transactionId, deadline)
+                databaseWork.complete(
+                    paymentId,
+                    PaymentProcessedEvent(
+                        paymentId, result.success, orderId, submissionStartedAt, now(), amount,
+                        transactionId, result.reason, spentInQueue,
+                    ),
+                )
+                meterRegistry.counter(
+                    "online_shop_payments",
+                    "stage", "completed",
+                    "account", account.accountName,
+                    "outcome", result.outcome,
+                ).increment()
+            } catch (exception: CancellationException) {
+                throw exception
+            } catch (exception: Exception) {
+                logger.error("Payment $paymentId processing failed", exception)
             } finally {
                 paymentsInProgress.decrementAndGet()
             }

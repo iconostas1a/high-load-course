@@ -1,21 +1,13 @@
 package ru.quipy.payments.logic
 
-import org.slf4j.LoggerFactory
 import java.util.*
 
 class PaymentSystemImpl(
     private val paymentAccounts: List<PaymentExternalSystemAdapter>,
     private val accountProperties: List<PaymentAccountProperties>,
 ) : PaymentService {
-    companion object {
-        val logger = LoggerFactory.getLogger(PaymentSystemImpl::class.java)
-    }
-
-    override fun submitPaymentRequest(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long) {
-        for (account in paymentAccounts) {
-            account.performPaymentAsync(paymentId, amount, paymentStartedAt, deadline)
-        }
-    }
+    override suspend fun submitPaymentRequest(paymentId: UUID, amount: Int, transactionId: UUID, deadline: Long): PaymentResult =
+        paymentAccounts.single().performPaymentAsync(paymentId, amount, transactionId, deadline)
 
     override fun executionProperties(): PaymentAccountProperties {
         return accountProperties.single()
