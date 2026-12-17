@@ -7,8 +7,6 @@ import io.micrometer.core.instrument.MeterRegistry
 import org.springframework.beans.factory.annotation.Value
 import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Configuration
-import ru.quipy.core.EventSourcingService
-import ru.quipy.payments.api.PaymentAggregate
 import ru.quipy.payments.logic.*
 import java.net.URI
 import java.net.http.HttpClient
@@ -35,14 +33,9 @@ class PaymentAccountsConfig {
     @Value("#{'\${payment.accounts}'.split(',')}")
     lateinit var allowedAccounts: List<String>
 
-    @Value("\${payment.request-timeout-millis}")
-    var requestTimeoutMillis: Long = 2_000
-
     @Bean
     fun paymentSystem(
-        paymentEventService: EventSourcingService<UUID, PaymentAggregate, PaymentAggregateState>,
         meterRegistry: MeterRegistry,
-        attemptDurationStore: PaymentAttemptDurationStore,
     ): PaymentService {
         val request = HttpRequest.newBuilder()
             .uri(URI("http://${paymentProviderHostPort}/external/accounts?serviceName=$serviceName&token=$token"))
@@ -63,12 +56,9 @@ class PaymentAccountsConfig {
         val adapters = accountProperties.map {
             PaymentExternalSystemAdapterImpl(
                 it,
-                paymentEventService,
                 paymentProviderHostPort,
                 token,
                 meterRegistry,
-                requestTimeoutMillis,
-                attemptDurationStore,
             )
         }
         return PaymentSystemImpl(adapters, accountProperties)

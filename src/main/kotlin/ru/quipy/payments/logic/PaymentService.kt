@@ -7,7 +7,7 @@ interface PaymentService {
     /**
      * Submit payment request to some external service.
      */
-    fun submitPaymentRequest(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long)
+    suspend fun submitPaymentRequest(paymentId: UUID, amount: Int, transactionId: UUID, deadline: Long): PaymentResult
 
     fun executionProperties(): PaymentAccountProperties
 }
@@ -19,13 +19,22 @@ interface PaymentService {
 
  */
 interface PaymentExternalSystemAdapter {
-    fun performPaymentAsync(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long)
+    suspend fun performPaymentAsync(paymentId: UUID, amount: Int, transactionId: UUID, deadline: Long): PaymentResult
 
     fun name(): String
 
     fun price(): Int
 
     fun isEnabled(): Boolean
+}
+
+data class PaymentResult(val success: Boolean, val reason: String?, val sent: Boolean = true) {
+    val outcome: String
+        get() = when {
+            success -> "success"
+            sent -> "failed"
+            else -> "timeout"
+        }
 }
 
 /**
